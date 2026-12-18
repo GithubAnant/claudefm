@@ -7,6 +7,7 @@ import { inspectEnvironment } from "../environment.js";
 import { formatClock, formatDisplayTitle, renderBar } from "../format.js";
 import { MpvController, type MpvAudioDevice } from "../mpv-controller.js";
 import { openInBrowser, playWithFfplay, resolveAvailableStream, resolvePlayer } from "../player.js";
+import { searchYouTube, type SearchResult } from "../search.js";
 import type { CommandRunner, EnvironmentInfo, MpvRuntimeState, ParsedArgs, Platform } from "../types.js";
 import { blankLines, centerText, paintScreen, type ScreenLine, wrapText } from "./screen.js";
 import {
@@ -27,7 +28,8 @@ const ARROW_DOWN = "\u001b[B";
 const ENTER_KEYS = new Set(["\r", "\n"]);
 const BACKSPACE_KEYS = new Set(["\u007f", "\b"]);
 const CLEAR_INPUT_KEYS = new Set(["\u0015", "\u000b", "\u001b\u007f"]);
-const COMMANDS = ["Set YT stream link", "Select output device", "GitHub repo"] as const;
+const COMMANDS = ["Search YouTube", "Set YT stream link", "Select output device", "GitHub repo"] as const;
+const MAX_VISIBLE_SEARCH_RESULTS = 8;
 const PROJECT_URL = "https://github.com/GithubAnant/claudefm";
 const SETTINGS_TIP = "tip: rewind 10-15s if live audio stutters";
 const RENDER_THROTTLE_MS = 500;
@@ -248,6 +250,7 @@ async function holdInteractiveDashboard(
   let pausedSince: number | null = state.runtime.paused ? Date.now() : null;
 
   const cleanup = async () => {
+    state.commandPalette = undefined;
     cleanupTasks.forEach((task) => task());
     cleanupTasks.clear();
     if (renderTimer) {
@@ -440,7 +443,7 @@ async function holdInteractiveDashboard(
       renderNow({ force: true });
     };
 
-    const handleSetStreamUrl = async (nextUrl: string) => {
+    const handleSetStreamUrl = async (nextUrl: string, { persist = true }: SetStreamUrlOptions = {}) => {
       state.url = nextUrl;
       state.error = undefined;
       state.status = "STARTING";
@@ -455,8 +458,14 @@ async function holdInteractiveDashboard(
       const availability = resolveAvailableStream(nextUrl, runner);
       state.url = availability.url;
       state.isLiveStream = availability.isLive;
-      await activeController.loadUrl(availability.url);
-      saveStreamUrl(nextUrl);
+      if (!persist && state.runtime.paused) {
+        await activeController.resumeFresh(availability.url);
+      } else {
+        await activeController.loadUrl(availability.url);
+      }
+      if (persist) {
+        saveStreamUrl(nextUrl);
+      }
     };
     const handleListAudioDevices = () => {
       const activeController = withController();
@@ -478,8 +487,10 @@ async function holdInteractiveDashboard(
 
       if (handleCommandPaletteKey(state, key, {
         setStreamUrl: handleSetStreamUrl,
+        searchYouTube,
         listAudioDevices: handleListAudioDevices,
         selectAudioDevice: handleSelectAudioDevice,
+        redraw: () => renderNow({ force: true }),
         openProject
       })) {
         renderNow({ force: true });
@@ -579,6 +590,7 @@ async function holdRecoveryDashboard(
     let settled = false;
 
     const teardown = () => {
+      state.commandPalette = undefined;
       stdin.off("data", handleKey);
       stdout.off("resize", handleResize);
       stdin.setRawMode?.(false);
@@ -596,7 +608,7 @@ async function holdRecoveryDashboard(
       resolve(value);
     };
 
-    const tryResolveUrl = (candidate: string) => {
+    const tryResolveUrl = (candidate: string, { persist = true }: SetStreamUrlOptions = {}) => {
       state.error = undefined;
       state.detail = "Checking the stream...";
       render(state, { force: true });
@@ -604,7 +616,9 @@ async function holdRecoveryDashboard(
       try {
         const availability = resolveAvailableStream(candidate, runner);
         state.url = availability.url;
-        saveStreamUrl(candidate);
+        if (persist) {
+          saveStreamUrl(candidate);
+        }
         finishWith(candidate);
       } catch (error) {
         state.error = `${formatPlaybackError(error)} Press s to search, or ctrl+p to enter a URL.`;
@@ -614,8 +628,8 @@ async function holdRecoveryDashboard(
     };
 
     const handleResize = () => render(state, { clear: true, force: true });
-    const handleSetStreamUrl = async (nextUrl: string) => {
-      tryResolveUrl(nextUrl);
+    const handleSetStreamUrl = async (nextUrl: string, options?: SetStreamUrlOptions) => {
+      tryResolveUrl(nextUrl, options);
     };
 
     const handleKey = (chunk: Buffer) => {
@@ -623,6 +637,8 @@ async function holdRecoveryDashboard(
 
       if (handleCommandPaletteKey(state, key, {
         setStreamUrl: handleSetStreamUrl,
+        searchYouTube,
+        redraw: () => render(state, { force: true }),
         openProject
       })) {
         render(state, { force: true });
@@ -672,13 +688,15 @@ async function holdStaticDashboard(
 
   return await new Promise<number>((resolve) => {
     const handleResize = () => render(state, { clear: true, force: true });
-    const handleSetStreamUrl = async (nextUrl: string) => {
+    const handleSetStreamUrl = async (nextUrl: string, { persist = true }: SetStreamUrlOptions = {}) => {
       state.url = nextUrl;
       state.error = undefined;
       state.detail = openBrowser
         ? "Stream link updated. Press o to open YouTube."
         : "Stream link updated.";
-      saveStreamUrl(nextUrl);
+      if (persist) {
+        saveStreamUrl(nextUrl);
+      }
     };
 
     const handleKey = (chunk: Buffer) => {
@@ -686,6 +704,8 @@ async function holdStaticDashboard(
 
       if (handleCommandPaletteKey(state, key, {
         setStreamUrl: handleSetStreamUrl,
+        searchYouTube,
+        redraw: () => render(state, { force: true }),
         openProject
       })) {
         render(state, { force: true });
@@ -860,14 +880,20 @@ function logoLines(width: number, mode: LogoMode): ScreenLine[] {
   ];
 }
 
+interface SetStreamUrlOptions {
+  persist?: boolean;
+}
+
 interface CommandPaletteActions {
-  setStreamUrl: (nextUrl: string) => Promise<void>;
+  setStreamUrl: (nextUrl: string, options?: SetStreamUrlOptions) => Promise<void>;
+  searchYouTube: (query: string) => Promise<SearchResult[]>;
+  redraw: () => void;
   listAudioDevices?: () => Promise<MpvAudioDevice[]>;
   selectAudioDevice?: (device: MpvAudioDevice) => Promise<void>;
   openProject?: () => boolean;
 }
 
-function handleCommandPaletteKey(state: DashboardState, key: string, actions: CommandPaletteActions): boolean {
+export function handleCommandPaletteKey(state: DashboardState, key: string, actions: CommandPaletteActions): boolean {
   if (!state.commandPalette) {
     if (key === CTRL_P) {
       state.commandPalette = { mode: "menu", input: state.url, selectedIndex: 0 };
@@ -878,7 +904,7 @@ function handleCommandPaletteKey(state: DashboardState, key: string, actions: Co
   }
 
   if (key === ESC) {
-    state.commandPalette = closeOrBackCommandPalette(state.commandPalette);
+    state.commandPalette = closeOrBackCommandPalette(state.commandPalette, state.url);
     return true;
   }
 
@@ -900,19 +926,28 @@ function handleCommandPaletteKey(state: DashboardState, key: string, actions: Co
     }
 
     if (ENTER_KEYS.has(key)) {
-      const selectedIndex = state.commandPalette.selectedIndex ?? 0;
-      if (selectedIndex === 0) {
+      const command = COMMANDS[state.commandPalette.selectedIndex ?? 0];
+      if (command === "Search YouTube") {
+        state.commandPalette = { mode: "search", input: "" };
+        return true;
+      }
+
+      if (command === "Set YT stream link") {
         state.commandPalette = { ...state.commandPalette, mode: "url", message: undefined };
         return true;
       }
 
-      if (selectedIndex === 2) {
+      if (command === "GitHub repo") {
         if (!actions.openProject?.()) {
           state.commandPalette = {
             ...state.commandPalette,
             message: "browser handoff unavailable"
           };
         }
+        return true;
+      }
+
+      if (command !== "Select output device") {
         return true;
       }
 
@@ -936,7 +971,7 @@ function handleCommandPaletteKey(state: DashboardState, key: string, actions: Co
       };
       void actions.listAudioDevices()
         .then((devices) => {
-          if (!isActiveDeviceRequest(state, requestId)) {
+          if (!isActivePaletteRequest(state, "devices", requestId)) {
             return;
           }
 
@@ -950,9 +985,10 @@ function handleCommandPaletteKey(state: DashboardState, key: string, actions: Co
             devices,
             message: devices.length > 0 ? undefined : "no output devices found"
           };
+          actions.redraw();
         })
         .catch((error: unknown) => {
-          if (!isActiveDeviceRequest(state, requestId)) {
+          if (!isActivePaletteRequest(state, "devices", requestId)) {
             return;
           }
 
@@ -965,19 +1001,21 @@ function handleCommandPaletteKey(state: DashboardState, key: string, actions: Co
             devices: [],
             message: error instanceof Error ? error.message : String(error)
           };
+          actions.redraw();
         });
     }
 
     return true;
   }
 
-  if (state.commandPalette.mode === "devices") {
-    const devices = state.commandPalette.devices ?? [];
+  if (state.commandPalette.mode === "devices" || state.commandPalette.mode === "results") {
+    const palette = state.commandPalette;
+    const itemCount = (palette.mode === "devices" ? palette.devices?.length : palette.results?.length) ?? 0;
 
     if (key === ARROW_UP || key === "k") {
       state.commandPalette = {
         ...state.commandPalette,
-        selectedIndex: wrapIndex((state.commandPalette.selectedIndex ?? 0) - 1, Math.max(1, devices.length))
+        selectedIndex: wrapIndex((palette.selectedIndex ?? 0) - 1, Math.max(1, itemCount))
       };
       return true;
     }
@@ -985,21 +1023,30 @@ function handleCommandPaletteKey(state: DashboardState, key: string, actions: Co
     if (key === ARROW_DOWN || key === "j") {
       state.commandPalette = {
         ...state.commandPalette,
-        selectedIndex: wrapIndex((state.commandPalette.selectedIndex ?? 0) + 1, Math.max(1, devices.length))
+        selectedIndex: wrapIndex((palette.selectedIndex ?? 0) + 1, Math.max(1, itemCount))
       };
       return true;
     }
 
     if (ENTER_KEYS.has(key)) {
-      const device = devices[state.commandPalette.selectedIndex ?? 0];
-      if (!device || !actions.selectAudioDevice) {
-        return true;
-      }
-
-      state.commandPalette = undefined;
-      void actions.selectAudioDevice(device).catch((error: unknown) => {
+      const selectedIndex = palette.selectedIndex ?? 0;
+      const reportActionError = (error: unknown) => {
         state.error = error instanceof Error ? error.message : String(error);
-      });
+        actions.redraw();
+      };
+      if (palette.mode === "results") {
+        const result = palette.results?.[selectedIndex];
+        if (result) {
+          state.commandPalette = undefined;
+          void actions.setStreamUrl(result.url, { persist: false }).catch(reportActionError);
+        }
+      } else {
+        const device = palette.devices?.[selectedIndex];
+        if (device && actions.selectAudioDevice) {
+          state.commandPalette = undefined;
+          void actions.selectAudioDevice(device).catch(reportActionError);
+        }
+      }
     }
 
     return true;
@@ -1007,6 +1054,13 @@ function handleCommandPaletteKey(state: DashboardState, key: string, actions: Co
 
   if (ENTER_KEYS.has(key)) {
     const nextUrl = state.commandPalette.input.trim();
+
+    if (state.commandPalette.mode === "search") {
+      if (nextUrl) {
+        startPaletteSearch(state, nextUrl, actions);
+      }
+      return true;
+    }
 
     if (!isSupportedStreamUrl(nextUrl)) {
       state.commandPalette = {
@@ -1053,23 +1107,45 @@ function handleCommandPaletteKey(state: DashboardState, key: string, actions: Co
   return true;
 }
 
-function closeOrBackCommandPalette(palette: CommandPaletteState): CommandPaletteState | undefined {
+function startPaletteSearch(state: DashboardState, query: string, actions: CommandPaletteActions): void {
+  const requestId = ++commandPaletteRequestId;
+  state.commandPalette = { mode: "results", input: query, requestId, selectedIndex: 0, message: "searching..." };
+
+  const finishSearch = (results: SearchResult[], message?: string) => {
+    if (isActivePaletteRequest(state, "results", requestId)) {
+      state.commandPalette = { ...state.commandPalette, results, message };
+      actions.redraw();
+    }
+  };
+
+  void actions.searchYouTube(query).then(
+    (results) => finishSearch(results, results.length > 0 ? undefined : "no results"),
+    (error: unknown) => finishSearch([], error instanceof Error ? error.message : String(error))
+  );
+}
+
+function closeOrBackCommandPalette(palette: CommandPaletteState, url: string): CommandPaletteState | undefined {
   if (palette.mode === "menu") {
     return undefined;
   }
 
-  return {
-    mode: "menu",
-    input: palette.input,
-    selectedIndex: palette.mode === "devices" ? 1 : 0
-  };
+  if (palette.mode === "devices") {
+    return { mode: "menu", input: palette.input, selectedIndex: COMMANDS.indexOf("Select output device") };
+  }
+
+  if (palette.mode === "url") {
+    return { mode: "menu", input: palette.input, selectedIndex: COMMANDS.indexOf("Set YT stream link") };
+  }
+
+  return { mode: "menu", input: url, selectedIndex: COMMANDS.indexOf("Search YouTube") };
 }
 
-function isActiveDeviceRequest(
+function isActivePaletteRequest(
   state: DashboardState,
+  mode: "devices" | "results",
   requestId: number
-): state is DashboardState & { commandPalette: CommandPaletteState & { mode: "devices"; requestId: number } } {
-  return state.commandPalette?.mode === "devices" && state.commandPalette.requestId === requestId;
+): state is DashboardState & { commandPalette: CommandPaletteState } {
+  return state.commandPalette?.mode === mode && state.commandPalette.requestId === requestId;
 }
 
 function wrapIndex(index: number, length: number): number {
@@ -1109,7 +1185,7 @@ function overlayCommandPalette(
   rows: number
 ): ScreenLine[] {
   const viewportLines = centerLines(lines, rows);
-  const modal = commandPaletteLines(palette, width);
+  const modal = commandPaletteLines(palette, width, rows);
   const start = Math.max(0, Math.floor((rows - modal.length) / 2));
 
   for (let index = 0; index < modal.length && start + index < viewportLines.length; index += 1) {
@@ -1134,10 +1210,10 @@ function centerLines(lines: ScreenLine[], rows: number): ScreenLine[] {
   return output;
 }
 
-function commandPaletteLines(palette: CommandPaletteState, width: number): ScreenLine[] {
+function commandPaletteLines(palette: CommandPaletteState, width: number, rows: number): ScreenLine[] {
   const boxWidth = Math.max(32, Math.min(width - 4, 64));
   const bodyWidth = Math.max(1, boxWidth - 6);
-  const lines = paletteBodyLines(palette, bodyWidth, boxWidth);
+  const lines = paletteBodyLines(palette, bodyWidth, boxWidth, rows);
   const footerLines = palette.mode === "menu"
     ? [
       modalLine("", "", bodyWidth, "modal", boxWidth),
@@ -1156,12 +1232,10 @@ function commandPaletteLines(palette: CommandPaletteState, width: number): Scree
   ];
 }
 
-function paletteBodyLines(palette: CommandPaletteState, bodyWidth: number, boxWidth: number): ScreenLine[] {
+function paletteBodyLines(palette: CommandPaletteState, bodyWidth: number, boxWidth: number, rows: number): ScreenLine[] {
   if (palette.mode === "menu") {
     return [
       modalLine("Commands", "esc", bodyWidth, "modalTitle", boxWidth),
-      modalLine("", "", bodyWidth, "modal", boxWidth),
-      modalLine("Search", "", bodyWidth, "modalMuted", boxWidth),
       modalLine("", "", bodyWidth, "modal", boxWidth),
       modalLine("Suggested", "", bodyWidth, "modalHot", boxWidth),
       ...COMMANDS.map((command, index) => modalLine(
@@ -1202,13 +1276,45 @@ function paletteBodyLines(palette: CommandPaletteState, bodyWidth: number, boxWi
     ];
   }
 
+  if (palette.mode === "results") {
+    const results = palette.results ?? [];
+    const selectedIndex = palette.selectedIndex ?? 0;
+    const visibleCount = Math.max(1, Math.min(MAX_VISIBLE_SEARCH_RESULTS, rows - 6));
+    const start = Math.max(0, selectedIndex - visibleCount + 1);
+    return [
+      modalLine("Results", "esc back", bodyWidth, "modalTitle", boxWidth),
+      modalLine("", "", bodyWidth, "modal", boxWidth),
+      ...results.slice(start, start + visibleCount).map((result, index) =>
+        searchResultLine(result, index + start === selectedIndex, bodyWidth, boxWidth)
+      ),
+      ...(palette.message ? [modalLine(palette.message, "", bodyWidth, "modalMuted", boxWidth)] : [])
+    ];
+  }
+
+  const isSearch = palette.mode === "search";
   return [
-    modalLine("Set YT stream link", "esc back", bodyWidth, "modalTitle", boxWidth),
+    modalLine(isSearch ? "Search YouTube" : "Set YT stream link", "esc back", bodyWidth, "modalTitle", boxWidth),
     modalLine("", "", bodyWidth, "modal", boxWidth),
-    modalLine("YouTube URL", "", bodyWidth, "modalHot", boxWidth),
-    modalInputLine(palette.input || "https://", bodyWidth, boxWidth),
-    modalLine(palette.message ?? "enter to apply", "", bodyWidth, palette.message ? "modalHot" : "modalMuted", boxWidth)
+    modalLine(isSearch ? "Query" : "YouTube URL", "", bodyWidth, "modalHot", boxWidth),
+    modalInputLine(isSearch ? palette.input : palette.input || "https://", bodyWidth, boxWidth),
+    modalLine(palette.message ?? (isSearch ? "enter to search" : "enter to apply"), "", bodyWidth,
+      palette.message ? "modalHot" : "modalMuted", boxWidth)
   ];
+}
+
+function searchResultLine(result: SearchResult, selected: boolean, width: number, boxWidth: number): ScreenLine {
+  const title = `${selected ? "> " : "  "}${result.title}`;
+  const right = result.isLive ? "LIVE" : result.duration ?? "";
+  const channel = result.channel && result.channel !== "NA" ? `  ${result.channel}` : "";
+  const channelFits = channel && title.length + channel.length + (right ? right.length + 2 : 0) <= width;
+  const line = modalLine(channelFits ? title + channel : title, right, width, selected ? "modalHot" : "modal", boxWidth);
+  if (channelFits) {
+    const channelStart = 3 + title.length;
+    const afterChannel = line.text.slice(channelStart + channel.length).padEnd(boxWidth - channelStart - channel.length);
+    const foreground = selected ? THEME.accent : THEME.text;
+    line.styledText = `${line.text.slice(0, channelStart)}${THEME.muted}${channel}${foreground}${afterChannel}`;
+  }
+  return line;
 }
 
 function modalLine(

@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import {
   CLAUDE_FM_URL,
   createCommandRunner,
@@ -15,7 +17,8 @@ import {
 import { CLAUDE_FM_SEARCH_LOCATOR, YTDLP_TIMEOUT_MS } from "../dist/constants.js";
 import { formatDisplayTitle } from "../dist/format.js";
 import { checkStreamAvailability, resolveAvailableStream } from "../dist/player.js";
-import { buildDashboard, LONG_PAUSE_RELOAD_MS, shouldRefreshPausedPlayback } from "../dist/tui/dashboard.js";
+import { parseSearchResults, searchYouTube } from "../dist/search.js";
+import { buildDashboard, handleCommandPaletteKey, LONG_PAUSE_RELOAD_MS, shouldRefreshPausedPlayback } from "../dist/tui/dashboard.js";
 import { formatArtistLine } from "../dist/tui/sections.js";
 import { detectColorMode, resolveTheme } from "../dist/tui/theme.js";
 
@@ -101,6 +104,41 @@ function dashboardState(overrides = {}) {
 function stripAnsi(text) {
   return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
 }
+
+test("parseSearchResults handles videos, live streams, and malformed lines", () => {
+  const output = [
+    "abcdefghijk\tLo-fi beats\tStudio\t3:45\tnot_live",
+    "tRsQsTMvPNg\tClaude FM\tClaude\tNA\tis_live",
+    "missing fields",
+    "invalid&url\tInvalid ID\tStudio\t3:45\tnot_live"
+  ].join("\r\n");
+
+  assert.deepEqual(parseSearchResults(output), [
+    {
+      id: "abcdefghijk", title: "Lo-fi beats", channel: "Studio", duration: "3:45", isLive: false,
+      url: "https://www.youtube.com/watch?v=abcdefghijk"
+    },
+    {
+      id: "tRsQsTMvPNg", title: "Claude FM", channel: "Claude", duration: undefined, isLive: true,
+      url: CLAUDE_FM_URL
+    }
+  ]);
+});
+
+test("searchYouTube skips yt-dlp for empty input", async (t) => {
+  const execFile = t.mock.method(childProcess, "execFile", () => {
+    assert.fail("yt-dlp should not run for an empty query");
+  });
+  syncBuiltinESMExports();
+
+  try {
+    assert.deepEqual(await searchYouTube(""), []);
+    assert.deepEqual(await searchYouTube(" \t\n"), []);
+  } finally {
+    execFile.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test("parseArgs defaults to play command and Claude FM URL", () => {
   assert.deepEqual(parseArgs([]), {
@@ -630,10 +668,98 @@ test("buildDashboard renders command palette", () => {
   const plainLines = stripAnsi(output).split("\n");
 
   assert.ok(plainLines.some((line) => line.includes("Commands") && line.includes("esc")));
+  assert.deepEqual(plainLines.filter((line) => line.includes("enter")).map((line) => line.trim().split(/\s{2,}/)[0]), [
+    "> Search YouTube", "Set YT stream link", "Select output device", "GitHub repo"
+  ]);
   assert.ok(plainLines.some((line) => line.includes("Set YT stream link") && line.includes("enter")));
   assert.ok(plainLines.some((line) => line.includes("Select output device") && line.includes("enter")));
   assert.ok(plainLines.some((line) => line.includes("GitHub repo") && line.includes("enter")));
   assert.ok(plainLines.some((line) => line.includes("tip: rewind 10-15s if live audio stutters")));
+});
+
+test("command palette searches asynchronously and plays the selected result without saving", async () => {
+  const state = dashboardState();
+  const results = parseSearchResults([
+    "abcdefghijk\tLo-fi beats\tStudio\t3:45\tnot_live",
+    "01234567890\tLive stream\tRadio\tNA\tis_live"
+  ].join("\n"));
+  const searched = [];
+  const played = [];
+  let redraws = 0;
+  const key = (input) => handleCommandPaletteKey(state, input, {
+    searchYouTube: async (query) => { searched.push(query); return results; },
+    setStreamUrl: async (...args) => { played.push(args); },
+    redraw: () => { redraws += 1; }
+  });
+
+  key("\u0010");
+  key("\r");
+  assert.equal(state.commandPalette.mode, "search");
+  key("\r");
+  assert.deepEqual(searched, []);
+  for (const letter of "hjkl") key(letter);
+  key("\u007f");
+  key("\r");
+  assert.deepEqual(searched, ["hjk"]);
+  assert.equal(state.commandPalette.message, "searching...");
+  await Promise.resolve();
+  assert.deepEqual(state.commandPalette.results, results);
+  assert.equal(redraws, 1);
+  key("k");
+  assert.equal(state.commandPalette.selectedIndex, 1);
+  key("\r");
+  assert.deepEqual(played, [[results[1].url, { persist: false }]]);
+  assert.equal(state.commandPalette, undefined);
+
+  key("\u0010");
+  key("j");
+  key("\r");
+  assert.equal(state.commandPalette.mode, "url");
+  key("\u001b");
+  assert.equal(state.commandPalette.selectedIndex, 1);
+  key("\r");
+  key("\r");
+  assert.deepEqual(played[1], [CLAUDE_FM_URL]);
+});
+
+test("command palette ignores a search replaced while it was loading", async () => {
+  const state = dashboardState({ commandPalette: { mode: "search", input: "old query" } });
+  const searches = [];
+  const key = (input) => handleCommandPaletteKey(state, input, {
+    searchYouTube: () => new Promise((resolve) => searches.push(resolve)),
+    setStreamUrl: async () => {},
+    redraw: () => {}
+  });
+
+  key("\r");
+  key("\u001b");
+  assert.equal(state.commandPalette.selectedIndex, 0);
+  key("\r");
+  key("new query");
+  key("\r");
+  searches[0]([{ title: "Old result" }]);
+  await Promise.resolve();
+  assert.equal(state.commandPalette.message, "searching...");
+  searches[1]([]);
+  await Promise.resolve();
+  assert.equal(state.commandPalette.message, "no results");
+});
+
+test("buildDashboard scrolls search results and keeps the selected row visible", () => {
+  const results = Array.from({ length: 10 }, (_, index) => ({
+    title: `Track ${index}`,
+    channel: "Studio",
+    duration: "3:45",
+    isLive: index === 9
+  }));
+  const state = dashboardState({ commandPalette: { mode: "results", input: "music", results, selectedIndex: 9 } });
+  const output = stripAnsi(withTerminalSize(80, 24, () => buildDashboard(state)));
+
+  assert.match(output, /Results\s+esc back/);
+  assert.equal((output.match(/Track \d/g) ?? []).length, 8);
+  assert.doesNotMatch(output, /Track 0|Track 1/);
+  assert.match(output, /Track 8\s+Studio\s+3:45/);
+  assert.match(output, /> Track 9\s+Studio\s+LIVE/);
 });
 
 test("paused playback refreshes only after a long pause", () => {

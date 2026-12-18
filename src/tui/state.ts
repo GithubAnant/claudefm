@@ -1,5 +1,6 @@
 import type { MpvRuntimeState } from "../types.js";
 import type { MpvAudioDevice } from "../mpv-controller.js";
+import type { SearchResult } from "../search.js";
 
 export interface DashboardState {
   status: string;
@@ -17,11 +18,12 @@ export interface DashboardState {
 }
 
 export interface CommandPaletteState {
-  mode: "menu" | "url" | "devices";
+  mode: "menu" | "url" | "devices" | "search" | "results";
   input: string;
   selectedIndex?: number;
   requestId?: number;
   devices?: MpvAudioDevice[];
+  results?: SearchResult[];
   message?: string;
 }
 
