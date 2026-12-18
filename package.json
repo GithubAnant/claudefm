@@ -1,6 +1,6 @@
 {
   "name": "claudefm",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Play the Claude FM YouTube live stream from your terminal.",
   "type": "module",
   "bin": {

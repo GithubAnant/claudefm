@@ -63,6 +63,8 @@ Use `claudefm open` when you intentionally want the browser version.
 | `o` | Open YouTube |
 | `q` | Quit |
 
+**Search** — Press `ctrl+p` to open the command palette, choose **Search YouTube**, then select a result to play its audio.
+
 ## Requirements
 
 Terminal playback needs:
