@@ -1,6 +1,10 @@
 # Release Notes
 
-## Unreleased
+## 0.1.7
+
+### Added
+
+- Press `ctrl+p` and choose **Search YouTube** to find and play YouTube audio from the command palette. Playing a result leaves your saved default stream in place.
 
 ### Fixed
 
